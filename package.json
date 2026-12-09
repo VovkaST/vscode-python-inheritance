@@ -2,7 +2,7 @@
   "name": "vscode-python-inheritance",
   "displayName": "Python Inheritance Visualizer",
   "description": "Visualize Python class inheritance and method overrides with Gutter icons and CodeLens, just like in PyCharm.",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "license": "MIT",
   "publisher": "KorotkoVladimir",
   "repository": {
@@ -121,7 +121,8 @@
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "package": "vsce package",
-    "publish": "vsce publish"
+    "publish": "vsce publish",
+    "test": "node test/run.js"
   },
   "devDependencies": {
     "@types/node": "^25.5.2",

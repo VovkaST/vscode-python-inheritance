@@ -17,6 +17,7 @@ export interface ClassBase {
   fullName?: string;
   originalName?: string;
   resolution?: 'local' | 'semantic';
+  targetId?: string;
 }
 
 export interface ClassNode {
@@ -26,6 +27,10 @@ export interface ClassNode {
   selectionRange: SerializedRange;
   members: { name: string, kind: number, range: SerializedRange, selectionRange: SerializedRange }[];
   bases: ClassBase[];
+}
+
+export function classId(node: ClassNode): string {
+  return JSON.stringify([node.className, node.selectionRange.startLine, node.selectionRange.startChar]);
 }
 
 export interface FileData {
@@ -38,8 +43,15 @@ export interface FileData {
 
 export class InheritanceStore {
   private cache = new Map<string, FileData>();
+  private previews = new Map<string, FileData>();
   private reverse = new Map<string, Set<ClassNode>>();
   private fileEdges = new Map<string, { key: string; node: ClassNode }[]>();
+  private incoming = new Map<string, Set<string>>();
+  private committedTargets = new Map<string, Set<string>>();
+  private previewBases = new WeakMap<ClassBase, FileData>();
+  private classIndexes = new WeakMap<FileData, { ids: Map<string, ClassNode>; names: Map<string, ClassNode[]> }>();
+  private reverseOrder = new WeakMap<ClassNode, number>();
+  private nextReverseOrder = 0;
   private dirty = new Map<string, number>();
   private generation = 0;
   private flushRun: Promise<void> = Promise.resolve();
@@ -58,14 +70,16 @@ export class InheritanceStore {
   public async load(): Promise<void> {
     try {
       this.cache = await this.persistence.load();
-      for (const uri of this.cache.keys()) this.reindex(uri);
+      for (const uri of this.cache.keys()) { this.reindexIncoming(uri); this.reindex(uri); }
     } catch (error) {
       this.persistenceAvailable = false;
       throw error;
     }
   }
 
-  private edgeKey(uri: string, name: string): string { return JSON.stringify([uri, name]); }
+  private edgeKey(uri: string, value: string, exact: boolean): string {
+    return JSON.stringify([uri, exact ? 'id' : 'name', value]);
+  }
 
   private reindex(uri: string): void {
     for (const edge of this.fileEdges.get(uri) || []) {
@@ -74,22 +88,54 @@ export class InheritanceStore {
       if (!nodes?.size) this.reverse.delete(edge.key);
     }
     const edges: { key: string; node: ClassNode }[] = [];
-    for (const node of this.cache.get(uri)?.classes || []) for (const base of node.bases) {
-      if (!base.uri) continue;
-      const key = this.edgeKey(base.uri, base.name);
-      let nodes = this.reverse.get(key);
-      if (!nodes) this.reverse.set(key, nodes = new Set());
-      nodes.add(node);
-      edges.push({ key, node });
+    const effective = this.effective(uri);
+    if (effective) this.classIndexes.delete(effective);
+    for (const node of effective?.classes || []) {
+      this.reverseOrder.set(node, this.nextReverseOrder++);
+      for (const base of node.bases) {
+        if (effective && this.previews.has(uri)) this.previewBases.set(base, effective);
+        if (!base.uri) continue;
+        const key = this.edgeKey(base.uri, base.targetId || base.name, !!base.targetId);
+        let nodes = this.reverse.get(key);
+        if (!nodes) this.reverse.set(key, nodes = new Set());
+        nodes.add(node);
+        edges.push({ key, node });
+      }
     }
     if (edges.length) this.fileEdges.set(uri, edges);
     else this.fileEdges.delete(uri);
   }
 
+  private reindexIncoming(uri: string): void {
+    for (const target of this.committedTargets.get(uri) || []) {
+      const sources = this.incoming.get(target);
+      sources?.delete(uri);
+      if (!sources?.size) this.incoming.delete(target);
+    }
+    const targets = new Set<string>();
+    for (const node of this.cache.get(uri)?.classes || []) for (const base of node.bases) {
+      if (base.uri) targets.add(base.uri);
+    }
+    for (const target of targets) {
+      let sources = this.incoming.get(target);
+      if (!sources) this.incoming.set(target, sources = new Set());
+      sources.add(uri);
+    }
+    if (targets.size) this.committedTargets.set(uri, targets);
+    else this.committedTargets.delete(uri);
+  }
+
   public changed(uri: string): void {
     if (this.disabled) return;
+    const saved = this.cache.get(uri);
+    if (saved) this.classIndexes.delete(saved);
+    this.reindexIncoming(uri);
     this.reindex(uri);
     this.dirty.set(uri, ++this.generation);
+  }
+
+  public previewChanged(uri: string): void {
+    if (!this.disabled) this.reindex(uri);
   }
 
   public scheduleSave(): void {
@@ -121,7 +167,7 @@ export class InheritanceStore {
     await this.flushRun.catch(() => { });
     try {
       await this.persistence.clear();
-      this.cache.clear(); this.reverse.clear(); this.fileEdges.clear(); this.dirty.clear();
+      this.cache.clear(); this.previews.clear(); this.reverse.clear(); this.fileEdges.clear(); this.incoming.clear(); this.committedTargets.clear(); this.dirty.clear();
     } catch (error) {
       this.disabled = false;
       if (this.dirty.size) this.scheduleSave();
@@ -129,69 +175,127 @@ export class InheritanceStore {
     }
   }
 
+  private effective(uri: string): FileData | undefined {
+    return this.previews.get(uri) ?? this.cache.get(uri);
+  }
+
   public entries(): IterableIterator<[string, FileData]> { return this.cache.entries(); }
-  public get(uri: vscode.Uri): FileData | undefined { return this.cache.get(uri.toString()); }
+  public get(uri: vscode.Uri): FileData | undefined { return this.effective(uri.toString()); }
+  public getSaved(uri: vscode.Uri): FileData | undefined { return this.cache.get(uri.toString()); }
+  public hasPreview(uri: vscode.Uri): boolean { return this.previews.has(uri.toString()); }
+  public setPreview(uri: vscode.Uri, data: FileData): void {
+    if (this.disabled) return;
+    const key = uri.toString();
+    this.previews.set(key, data);
+    this.previewChanged(key);
+  }
+  public clearPreview(uri: vscode.Uri): boolean {
+    if (this.disabled) return false;
+    const key = uri.toString();
+    const removed = this.previews.delete(key);
+    if (removed) this.previewChanged(key);
+    return removed;
+  }
   public delete(uri: vscode.Uri): void {
     if (this.disabled) return;
     const key = uri.toString();
+    const previewRemoved = this.previews.delete(key);
     if (this.cache.delete(key)) this.changed(key);
+    else if (previewRemoved) this.previewChanged(key);
   }
   public set(uri: vscode.Uri, data: FileData): void {
     if (this.disabled) return;
     const key = uri.toString();
+    this.previews.delete(key);
     this.cache.set(key, data); this.changed(key);
   }
 
-  /**
-   * Finds all parents of a class (recursive)
-   */
-  public getFullMRO(uri: string, className: string, visible: (uri: string) => boolean = () => true): ClassNode[] {
-    const mro: ClassNode[] = [];
+  public getReferencingFiles(targetUri: string): readonly string[] {
+    return [...(this.incoming.get(targetUri) || [])];
+  }
+
+  private classIndex(data: FileData | undefined): { ids: Map<string, ClassNode>; names: Map<string, ClassNode[]> } {
+    if (!data) return { ids: new Map(), names: new Map() };
+    const existing = this.classIndexes.get(data);
+    if (existing) return existing;
+    const index = { ids: new Map<string, ClassNode>(), names: new Map<string, ClassNode[]>() };
+    for (const node of data.classes) {
+      index.ids.set(classId(node), node);
+      const named = index.names.get(node.className) || [];
+      named.push(node);
+      index.names.set(node.className, named);
+    }
+    this.classIndexes.set(data, index);
+    return index;
+  }
+
+  public getClassForBase(base: ClassBase): ClassNode | undefined {
+    const data = this.effective(base.uri);
+    const index = this.classIndex(data);
+    if (base.targetId) {
+      if (this.previews.has(base.uri) && this.previewBases.get(base) !== data) {
+        // Сохранённые ссылки можно перенести в черновик только при уникальном имени.
+        const saved = this.classIndex(this.cache.get(base.uri)).names.get(base.name) || [];
+        const matches = index.names.get(base.name) || [];
+        return saved.length === 1 && classId(saved[0]) === base.targetId && matches.length === 1 ? matches[0] : undefined;
+      }
+      const exact = index.ids.get(base.targetId);
+      return exact?.className === base.name ? exact : undefined;
+    }
+    const matches = index.names.get(base.name) || [];
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  public getFullMRO(node: ClassNode, visible: (uri: string) => boolean = () => true): ClassNode[] {
+    const result: ClassNode[] = [];
+    const key = (item: ClassNode) => JSON.stringify([item.uri, classId(item)]);
     const visited = new Set<string>();
-    const queue: { uri: string, name: string }[] = [{ uri, name: className }];
-
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      const key = `${current.uri}#${current.name}`;
-      if (visited.has(key)) continue;
-      visited.add(key);
-
+    const queue = [node];
+    for (let i = 0; i < queue.length; i++) {
+      const current = queue[i];
+      const id = key(current);
+      if (visited.has(id)) continue;
+      visited.add(id);
       if (!visible(current.uri)) continue;
-      const fileData = this.cache.get(current.uri);
-      if (fileData) {
-        const node = fileData.classes.find(c => c.className === current.name);
-        if (node) {
-          if (key !== `${uri}#${className}`) {
-            mro.push(node);
-          }
-          for (const base of node.bases) {
-            queue.push({ uri: base.uri, name: base.name });
-          }
-        }
+      if (i !== 0) result.push(current);
+      for (const base of current.bases) {
+        const parent = this.getClassForBase(base);
+        if (parent) queue.push(parent);
       }
     }
-    return mro;
+    return result;
   }
 
-  /**
-   * Finds all direct subclasses of a class
-   */
-  public getSubclasses(uri: string, className: string): ClassNode[] {
-    return [...(this.reverse.get(this.edgeKey(uri, className)) || [])];
+  public getSubclasses(node: ClassNode): ClassNode[] {
+    const ids = [classId(node)];
+    if (this.previews.has(node.uri)) {
+      const saved = this.classIndex(this.cache.get(node.uri)).names.get(node.className) || [];
+      const current = this.classIndex(this.previews.get(node.uri)).names.get(node.className) || [];
+      if (saved.length === 1 && current.length === 1) ids.push(classId(saved[0]));
+    }
+    const candidates = new Set<ClassNode>();
+    for (const id of ids) for (const candidate of this.reverse.get(this.edgeKey(node.uri, id, true)) || []) candidates.add(candidate);
+    for (const candidate of this.reverse.get(this.edgeKey(node.uri, node.className, false)) || []) candidates.add(candidate);
+    const target = classId(node);
+    return [...candidates].sort((a, b) => this.reverseOrder.get(a)! - this.reverseOrder.get(b)!).filter(candidate => candidate.bases.some(base => {
+      if (base.uri !== node.uri || base.name !== node.className) return false;
+      const resolved = this.getClassForBase(base);
+      return resolved !== undefined && classId(resolved) === target;
+    }));
   }
 
-  public getDescendants(uri: string, className: string, visible: (uri: string) => boolean = () => true): ClassNode[] {
-    const root = this.edgeKey(uri, className);
-    const visited = new Set([root]);
-    const emitted = new Set<ClassNode>();
+  public getDescendants(node: ClassNode, visible: (uri: string) => boolean = () => true): ClassNode[] {
+    const key = (item: ClassNode) => JSON.stringify([item.uri, classId(item)]);
+    const visited = new Set([key(node)]);
     const result: ClassNode[] = [];
-    const queue = [{ uri, name: className }];
+    const queue = [node];
     for (let i = 0; i < queue.length; i++) {
-      for (const node of this.getSubclasses(queue[i].uri, queue[i].name)) {
-        const key = this.edgeKey(node.uri, node.className);
-        if (key === root || !visible(node.uri)) continue;
-        if (!emitted.has(node)) { emitted.add(node); result.push(node); }
-        if (!visited.has(key)) { visited.add(key); queue.push({ uri: node.uri, name: node.className }); }
+      for (const child of this.getSubclasses(queue[i])) {
+        const id = key(child);
+        if (visited.has(id) || !visible(child.uri)) continue;
+        visited.add(id);
+        result.push(child);
+        queue.push(child);
       }
     }
     return result;

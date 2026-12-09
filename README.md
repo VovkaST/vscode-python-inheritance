@@ -76,3 +76,9 @@ MIT. See [LICENSE](LICENSE) for details.
 
 ---
 Built with love for Python developers. ❤️
+
+### Index updates and tests
+
+In `onSave` and `onType` modes, Python file changes in the workspace are coalesced and indexed in the background, including file creation and deletion. The same folder-specific exclusions apply to the initial scan and watched changes. Dirty editors are deferred until saved or closed. In `onType` mode, edits are displayed after a short debounce using a temporary in-memory preview. Only saved content is persisted. `manual` mode updates through reindexing or opening a file.
+
+Run the automated Node tests with `yarn test`.

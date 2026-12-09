@@ -1,12 +1,13 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { ClassBase, ClassNode, FileData, InheritanceStore } from './inheritanceStore';
+import { classId, ClassBase, ClassNode, FileData, InheritanceStore } from './inheritanceStore';
 import { parsePython } from './pythonParser';
-import { resolveLocal } from './localResolver';
+import { LocalResolver, LocalResolution } from './localResolver';
 
 let store: InheritanceStore;
 let outputChannel: vscode.LogOutputChannel;
-let changeTimeout: NodeJS.Timeout | undefined;
+let cancelRuntime: (() => void) | undefined;
+
 
 // Tracking unresolved bases for background resolution
 type PendingBase = { uri: string, data: FileData, cls: ClassNode, base: ClassBase, revision: number };
@@ -71,22 +72,25 @@ function targetVisible(uri: string, allowExternal = vscode.workspace.getConfigur
   const parts = path.relative(root.uri.fsPath, target.fsPath).replace(/\\/g, '/').split('/');
   return !['.venv', 'venv', '.tox', '.nox'].some(part => excludes[`**/${part}/**`] && parts.includes(part));
 }
-function visibleMRO(uri: string, name: string): ClassNode[] {
+function visibleMRO(node: ClassNode): ClassNode[] {
   const allowExternal = vscode.workspace.getConfiguration('pythonInheritance').get<boolean>('analyzeExternalLibraries', true);
-  return allowExternal ? store.getFullMRO(uri, name) : store.getFullMRO(uri, name, target => targetVisible(target, false));
+  return store.getFullMRO(node, target => allowExternal || targetVisible(target, false));
 }
-function visibleSubclasses(uri: string, name: string): ClassNode[] {
-  const subclasses = store.getSubclasses(uri, name);
+function visibleSubclasses(node: ClassNode): ClassNode[] {
   const allowExternal = vscode.workspace.getConfiguration('pythonInheritance').get<boolean>('analyzeExternalLibraries', true);
-  return allowExternal ? subclasses : subclasses.filter(node => targetVisible(node.uri, false));
+  return store.getSubclasses(node).filter(child => allowExternal || targetVisible(child.uri, false));
 }
-
-function visibleDescendants(uri: string, name: string): ClassNode[] {
+function visibleDescendants(node: ClassNode): ClassNode[] {
   const allowExternal = vscode.workspace.getConfiguration('pythonInheritance').get<boolean>('analyzeExternalLibraries', true);
-  return store.getDescendants(uri, name, target => allowExternal || targetVisible(target, false));
+  return store.getDescendants(node, target => allowExternal || targetVisible(target, false));
+}
+function containingClass(data: FileData, position: vscode.Position): ClassNode | undefined {
+  return data.classes.filter(c => InheritanceStore.toRange(c.range).contains(position))
+    .sort((a, b) => b.range.startLine - a.range.startLine || b.range.startChar - a.range.startChar || a.range.endLine - b.range.endLine || a.range.endChar - b.range.endChar)[0];
 }
 
 export async function deactivate() {
+  cancelRuntime?.();
   if (store) {
     try { await store.save(); }
     catch (error) { outputChannel.error(`Failed to save inheritance cache during shutdown: ${error}`); }
@@ -173,8 +177,8 @@ export async function activate(context: vscode.ExtensionContext) {
     const bothVar: vscode.Range[] = [];
 
     for (const node of fileData.classes) {
-      const mro = visibleMRO(editor.document.uri.toString(), node.className);
-      const subClasses = visibleDescendants(editor.document.uri.toString(), node.className);
+      const mro = visibleMRO(node);
+      const subClasses = visibleDescendants(node);
       const overriddenNames = new Set(subClasses.flatMap(s => (s.members || []).map(m => m.name)));
 
       for (const member of node.members || []) {
@@ -211,24 +215,83 @@ export async function activate(context: vscode.ExtensionContext) {
   let resolutionRun: Promise<void> = Promise.resolve();
   let indexingRun: Promise<void> = Promise.resolve();
   let eligibleWorkspaceFiles: Set<string> | undefined;
+  const localResolver = new LocalResolver(vscode.workspace.workspaceFolders || []);
+  const previews = new Map<string, NodeJS.Timeout>();
+  const deferredWatch = new Set<string>();
+  cancelRuntime = () => { for (const timer of previews.values()) clearTimeout(timer); previews.clear(); if (watchTimer) clearTimeout(watchTimer); };
+  const epochs = new Map<string, number>();
+  const bump = (key: string) => epochs.set(key, (epochs.get(key) || 0) + 1);
+  const epoch = (key: string) => epochs.get(key) || 0;
+  const pendingByUri = new Map<string, Set<ClassBase>>();
+  function removePending(uri: string) {
+    for (const base of pendingByUri.get(uri) || []) pendingBases.delete(base);
+    pendingByUri.delete(uri);
+  }
+  function indexPending(uri: string, data: FileData) {
+    removePending(uri);
+    const bases = new Set<ClassBase>();
+    for (const cls of data.classes) for (const base of cls.bases) if (!base.uri && base.resolvePos) {
+      pendingBases.set(base, { uri, data, cls, base, revision: analysisVersions.get(data)?.revision ?? 0 });
+      bases.add(base);
+    }
+    if (bases.size) pendingByUri.set(uri, bases);
+  }
+  function refreshPending(uris: Iterable<string>) {
+    for (const uri of uris) {
+      const data = store.getSaved(vscode.Uri.parse(uri));
+      if (data) indexPending(uri, data); else removePending(uri);
+    }
+  }
   async function flushChanges() {
     try { await store.save(); }
     catch (error) { outputChannel.error(`Failed to save inheritance cache: ${error}`); }
   }
-  function recordLocal(result: ReturnType<typeof resolveLocal>) {
+  function recordLocal(result: LocalResolution) {
     for (const uri of result.changedUris) store.changed(uri);
+    refreshPending(result.affectedUris);
   }
   const analysisVersions = new WeakMap<FileData, { uri: vscode.Uri, revision: number }>();
   const revisions = new Map<string, number>();
   const revision = (uri: vscode.Uri) => revisions.get(uri.toString()) || 0;
-  context.subscriptions.push(vscode.workspace.onDidChangeTextDocument(event => {
-    if (event.document.languageId !== 'python' || event.contentChanges.length === 0) return;
-    const key = event.document.uri.toString();
-    revisions.set(key, (revisions.get(key) || 0) + 1);
-  }));
   const openDocuments = new Map((vscode.workspace.textDocuments || []).map(doc => [doc.uri.toString(), doc]));
+  context.subscriptions.push(vscode.workspace.onDidChangeTextDocument(event => {
+    if (event.document.languageId !== 'python') return;
+    const doc = event.document, key = doc.uri.toString();
+    if (!doc.isDirty) {
+      const timer = previews.get(key); if (timer) clearTimeout(timer); previews.delete(key);
+      if (store.clearPreview(doc.uri)) {
+        codeLensProvider.refresh();
+        for (const editor of vscode.window.visibleTextEditors) if (editor.document === doc) void updateDecorations(editor);
+      }
+    }
+    if (event.contentChanges.length === 0) return;
+    revisions.set(key, (revisions.get(key) || 0) + 1);
+    const old = previews.get(key); if (old) clearTimeout(old);
+    if (getConfiguration().get<string>('indexingStrategy', 'onSave') !== 'onType') return;
+    const version = revision(doc.uri);
+    previews.set(key, setTimeout(() => {
+      previews.delete(key);
+      if (!store.isActive || openDocuments.get(key) !== doc || revision(doc.uri) !== version || !doc.isDirty) return;
+      try {
+        const parsed = parsePython(doc.getText(), key);
+        const data: FileData = { mtime: 0, classes: parsed.classes, bindings: parsed.bindings, hasErrors: parsed.hasErrors };
+        localResolver.preview(key, data);
+        store.setPreview(doc.uri, data);
+      } catch (error) { outputChannel.error(`Failed to preview inheritance: ${error}`); return; }
+      codeLensProvider.refresh();
+      for (const editor of vscode.window.visibleTextEditors) if (editor.document === doc) void updateDecorations(editor);
+    }, 250));
+  }));
   context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(doc => openDocuments.set(doc.uri.toString(), doc)));
-  context.subscriptions.push(vscode.workspace.onDidCloseTextDocument(doc => openDocuments.delete(doc.uri.toString())));
+  context.subscriptions.push(vscode.workspace.onDidCloseTextDocument(doc => {
+    const key = doc.uri.toString(); openDocuments.delete(key);
+    const timer = previews.get(key); if (timer) clearTimeout(timer); previews.delete(key);
+    store.clearPreview(doc.uri);
+    const saved = store.getSaved(doc.uri);
+    if (saved) { analysisVersions.set(saved, { uri: doc.uri, revision: revision(doc.uri) }); indexPending(key, saved); }
+    codeLensProvider.refresh();
+    if (deferredWatch.delete(key) && getConfiguration().get<string>('indexingStrategy', 'onSave') !== 'manual') queueWatch(doc.uri);
+  }));
   function openDocument(uri: vscode.Uri): vscode.TextDocument | undefined {
     return openDocuments.get(uri.toString());
   }
@@ -238,11 +301,9 @@ export async function activate(context: vscode.ExtensionContext) {
     const source = analysisVersions.get(data);
     if (!source || revision(source.uri) !== source.revision) return false;
     const uriStr = uri.toString();
-    for (const cls of data.classes) for (const base of cls.bases) if (!base.uri && base.resolvePos) {
-      pendingBases.set(base, { uri: uriStr, data, cls, base, revision: source.revision });
-    }
     data.workspaceIndexed ||= store.get(uri)?.workspaceIndexed;
     store.set(uri, data);
+    indexPending(uriStr, data);
     return true;
   }
 
@@ -278,19 +339,20 @@ export async function activate(context: vscode.ExtensionContext) {
     const targetSelectionRange = 'targetSelectionRange' in def ? (def as vscode.LocationLink).targetSelectionRange || targetRange : targetRange;
 
     if (!shouldAnalyzeTarget(targetUri)) return undefined;
-    const cached = store.get(targetUri);
+    const cached = store.getSaved(targetUri);
+    const targetVersion = revision(targetUri);
     const opened = openDocument(targetUri);
+    if (opened?.isDirty) return undefined;
     if (cached && cached.mtime && !opened?.isDirty) {
       try {
         const stat = await vscode.workspace.fs.stat(targetUri);
-        if (!isCurrent()) return undefined;
+        if (!isCurrent() || openDocument(targetUri)?.isDirty || revision(targetUri) !== targetVersion || store.getSaved(targetUri) !== cached) return undefined;
         if (stat.mtime === cached.mtime && cached.classes.some(cls => InheritanceStore.toRange(cls.range).contains(targetSelectionRange.start))) {
           return { uri: targetUri, range: targetSelectionRange };
         }
       } catch { /* Retry through the provider. */ }
     }
     if (!isCurrent()) return undefined;
-    const targetVersion = revision(targetUri);
     const symbols = await symbolsFor(targetUri, targetVersion);
 
     if (!isCurrent()) return undefined;
@@ -306,19 +368,23 @@ export async function activate(context: vscode.ExtensionContext) {
       };
 
       if (isClassAtPosition(symbols)) {
-        if (revision(targetUri) !== targetVersion) return undefined;
-        if (store.get(targetUri) === cached && shouldAnalyzeTarget(targetUri)) {
+        if (openDocument(targetUri)?.isDirty || revision(targetUri) !== targetVersion) return undefined;
+        if (store.getSaved(targetUri) === cached && shouldAnalyzeTarget(targetUri)) {
           if (!isCurrent()) return undefined;
           const data = await analyzeFile(targetUri);
-          if (!isCurrent() || revision(targetUri) !== targetVersion || !data) return undefined;
-          if (store.get(targetUri) === cached) {
+          if (!isCurrent() || openDocument(targetUri)?.isDirty || revision(targetUri) !== targetVersion || !data) return undefined;
+          if (store.getSaved(targetUri) === cached) {
             try { data.mtime = openDocument(targetUri)?.isDirty ? 0 : (await vscode.workspace.fs.stat(targetUri)).mtime; } catch { /* External file may be virtual. */ }
-            if (!isCurrent() || revision(targetUri) !== targetVersion) return undefined;
-            if (store.get(targetUri) === cached && !commitAnalysis(targetUri, data)) return undefined;
+            if (!isCurrent() || openDocument(targetUri)?.isDirty || revision(targetUri) !== targetVersion) return undefined;
+            if (store.getSaved(targetUri) === cached) {
+              invalidateTargets(targetUri.toString());
+              if (!commitAnalysis(targetUri, data)) return undefined;
+              recordLocal(localResolver.applyChanges([[targetUri.toString(), data]]));
+            }
           }
         }
-        if (!isCurrent() || revision(targetUri) !== targetVersion) return undefined;
-        const current = store.get(targetUri);
+        if (!isCurrent() || openDocument(targetUri)?.isDirty || revision(targetUri) !== targetVersion) return undefined;
+        const current = store.getSaved(targetUri);
         if (!current || !current.classes.some(cls => InheritanceStore.toRange(cls.range).contains(targetSelectionRange.start))) return undefined;
         return { uri: targetUri, range: targetSelectionRange };
       }
@@ -327,22 +393,22 @@ export async function activate(context: vscode.ExtensionContext) {
     return resolveSymbolDeeply(targetUri, targetSelectionRange.start, isCurrent, depth + 1);
   }
 
-  async function analyzeFile(uri: vscode.Uri): Promise<FileData | undefined> {
+  async function analyzeFile(uri: vscode.Uri, disk = false): Promise<FileData | undefined> {
     const version = revision(uri);
-    const key = `${uri.toString()}#${version}`;
+    const key = `${uri.toString()}#${version}#${disk}`;
     let work = analyses.get(key);
     if (!work) {
-      work = analyzeDocument(uri, version);
+      work = analyzeDocument(uri, version, disk);
       analyses.set(key, work);
       work.finally(() => { if (analyses.get(key) === work) analyses.delete(key); }).catch(() => { });
     }
     return work;
   }
 
-  async function analyzeDocument(uri: vscode.Uri, version: number): Promise<FileData | undefined> {
+  async function analyzeDocument(uri: vscode.Uri, version: number, disk: boolean): Promise<FileData | undefined> {
     const opened = openDocument(uri);
     let source: string;
-    if (opened) source = opened.getText();
+    if (!disk && opened && !opened.isDirty) source = opened.getText();
     else {
       const bytes = await vscode.workspace.fs.readFile(uri);
       try {
@@ -350,6 +416,7 @@ export async function activate(context: vscode.ExtensionContext) {
         const cookie = source.split(/\r?\n/, 2).join('\n').match(/coding[:=]\s*([-\w.]+)/i);
         if (cookie && !/^utf[-_]?8$/i.test(cookie[1])) throw new Error('Non-UTF-8 source');
       } catch {
+        if (opened?.isDirty) return undefined;
         source = (await vscode.workspace.openTextDocument(uri)).getText();
       }
     }
@@ -393,22 +460,9 @@ export async function activate(context: vscode.ExtensionContext) {
     });
   }
 
-  // Restore unresolved persisted entries once; later commits add their own entries.
-  function restorePending() {
-    if (!store.isActive) { pendingBases.clear(); return; }
-    for (const [base, item] of pendingBases) {
-      if (store.get(vscode.Uri.parse(item.uri)) !== item.data || revision(vscode.Uri.parse(item.uri)) !== item.revision || base.uri) pendingBases.delete(base);
-    }
-    for (const [uri, data] of store.entries()) {
-      for (const cls of data.classes) for (const base of cls.bases) {
-        if (!base.uri && base.resolvePos) {
-          const ver = analysisVersions.get(data)?.revision ?? 0;
-          if (revision(vscode.Uri.parse(uri)) === ver) pendingBases.set(base, { uri, data, cls, base, revision: ver });
-        }
-      }
-    }
-  }
-  restorePending();
+  // Build once from the persisted cache; later updates touch only affected files.
+  for (const [uri, data] of store.entries()) indexPending(uri, data);
+  recordLocal(localResolver.rebuild(store.entries(), vscode.workspace.workspaceFolders || []));
 
   async function resolvePendingBases(token: vscode.CancellationToken, progress: vscode.Progress<{ message?: string, increment?: number }>) {
     const previous = resolutionRun;
@@ -418,7 +472,6 @@ export async function activate(context: vscode.ExtensionContext) {
   }
 
   async function resolvePendingBasesNow(token: vscode.CancellationToken, progress: vscode.Progress<{ message?: string, increment?: number }>) {
-    restorePending();
     const attempted = new Set<ClassBase>();
     const background = getConfiguration().get<string>('semanticResolution', 'onOpen') === 'background';
     function reachableClasses(): Set<ClassNode> {
@@ -434,8 +487,8 @@ export async function activate(context: vscode.ExtensionContext) {
         reached.add(cls);
         for (const base of cls.bases) {
           if (!base.uri || !targetVisible(base.uri)) continue;
-          const targets = store.get(vscode.Uri.parse(base.uri))?.classes.filter(c => c.className === base.name) || [];
-          if (targets.length === 1) queue.push(targets[0]);
+          const target = store.getClassForBase(base);
+          if (target) queue.push(target);
         }
       }
       return reached;
@@ -443,17 +496,17 @@ export async function activate(context: vscode.ExtensionContext) {
     while (store.isActive && pendingBases.size && !token.isCancellationRequested) {
       const reachable = background ? undefined : reachableClasses();
       const unique = new Map<ClassBase, PendingBase>();
-      for (const item of pendingBases.values()) {
-        if (!attempted.has(item.base) && (background || reachable?.has(item.cls))) unique.set(item.base, item);
-      }
+      const candidates = background ? pendingBases.values() : (function* () {
+        for (const cls of reachable || []) for (const base of pendingByUri.get(cls.uri) || []) {
+          const item = pendingBases.get(base); if (item?.cls === cls) yield item;
+        }
+      })();
+      for (const item of candidates) if (!attempted.has(item.base)) unique.set(item.base, item);
       if (!unique.size) break;
-      for (const item of unique.values()) pendingBases.delete(item.base);
       for (const key of unique.keys()) attempted.add(key);
       try {
         await resolveBatch([...unique.values()], token, progress);
-        if (store.isActive && token.isCancellationRequested) for (const item of unique.values()) pendingBases.set(item.base, item);
       } catch (error) {
-        if (store.isActive) for (const item of unique.values()) pendingBases.set(item.base, item);
         store.scheduleSave();
         throw error;
       }
@@ -474,20 +527,23 @@ export async function activate(context: vscode.ExtensionContext) {
       const sourceData = item.data;
       const sourceBase = item.base;
       const itemUri = vscode.Uri.parse(item.uri);
-      if (store.get(itemUri) !== sourceData || revision(itemUri) !== item.revision || sourceBase.uri || !sourceBase.resolvePos) return;
-      const isCurrent = () => store.isActive && !token.isCancellationRequested && store.get(itemUri) === sourceData && revision(itemUri) === item.revision;
+      if (store.getSaved(itemUri) !== sourceData || openDocument(itemUri)?.isDirty || revision(itemUri) !== item.revision || sourceBase.uri || !sourceBase.resolvePos) return;
+      const isCurrent = () => store.isActive && !token.isCancellationRequested && store.getSaved(itemUri) === sourceData && !openDocument(itemUri)?.isDirty && revision(itemUri) === item.revision;
       const deepDef = await resolveSymbolDeeply(itemUri, new vscode.Position(sourceBase.resolvePos.line, sourceBase.resolvePos.character), isCurrent);
       if (deepDef && targetVisible(deepDef.uri.toString()) && isCurrent()) {
-        const classes = store.get(deepDef.uri)?.classes || [];
+        if (openDocument(deepDef.uri)?.isDirty) return;
+        const classes = store.getSaved(deepDef.uri)?.classes || [];
         const target = classes.find(cls => InheritanceStore.toRange(cls.selectionRange).contains(deepDef.range.start)) ||
           classes.filter(cls => InheritanceStore.toRange(cls.range).contains(deepDef.range.start))
             .sort((a, b) => b.range.startLine - a.range.startLine || b.range.startChar - a.range.startChar)[0];
-        if (!target || classes.filter(cls => cls.className === target.className).length !== 1) return;
+        if (!target) return;
         sourceBase.originalName ||= sourceBase.name;
         sourceBase.uri = deepDef.uri.toString();
         sourceBase.name = target.className;
         sourceBase.resolution = 'semantic';
+        sourceBase.targetId = classId(target);
         changedUris.add(item.uri);
+        pendingBases.delete(sourceBase); pendingByUri.get(item.uri)?.delete(sourceBase);
       }
     });
 
@@ -508,7 +564,9 @@ export async function activate(context: vscode.ExtensionContext) {
     const config = vscode.workspace.getConfiguration('pythonInheritance', root);
     const custom = config.get<Record<string, boolean>>('exclude', {});
     const search = vscode.workspace.getConfiguration('search', root).get<Record<string, boolean | object>>('exclude', {});
+    const files = vscode.workspace.getConfiguration('files', root).get<Record<string, boolean | object>>('exclude', {});
     const combined: Record<string, boolean> = { ...DEFAULT_EXCLUDES, ...custom };
+    for (const [pattern, enabled] of Object.entries(files)) if (enabled === true) combined[pattern] = true;
     for (const [pattern, enabled] of Object.entries(search)) {
       if (enabled === true) combined[pattern] = true;
     }
@@ -530,6 +588,122 @@ export async function activate(context: vscode.ExtensionContext) {
     }));
     return [...new Map(files.flat().map(uri => [uri.toString(), uri])).values()];
   }
+
+  function invalidateTargets(key: string) {
+    for (const source of store.getReferencingFiles(key)) {
+      const data = store.getSaved(vscode.Uri.parse(source));
+      if (!data) continue;
+      let changed = false;
+      for (const cls of data.classes) for (const base of cls.bases) {
+        if (base.uri === key && base.resolution === 'semantic') {
+          base.uri = ''; base.name = base.originalName || base.name;
+          base.resolution = undefined; base.targetId = undefined; changed = true;
+        }
+      }
+      if (changed) { store.changed(source); indexPending(source, data); }
+    }
+  }
+  async function eligibleFiles(uris: vscode.Uri[]): Promise<Set<string>> {
+    const groups = new Map<string, { root: vscode.WorkspaceFolder, paths: string[] }>();
+    for (const uri of uris) {
+      const root = vscode.workspace.getWorkspaceFolder(uri);
+      if (!root || !uri.fsPath.endsWith('.py')) continue;
+      const key = root.uri.toString();
+      let group = groups.get(key);
+      if (!group) groups.set(key, group = { root, paths: [] });
+      const relative = path.relative(root.uri.fsPath, uri.fsPath).replace(/\\/g, '/');
+      group.paths.push(relative.replace(/[\[\]*?{},]/g, c => c === '[' ? '[[]' : c === ']' ? '[]]' : `[${c}]`));
+    }
+    const eligible = new Set<string>();
+    await Promise.all([...groups.values()].map(async ({ root, paths }) => {
+      // Bounded patterns prevent large Git checkouts from issuing one query per file.
+      for (let i = 0; i < paths.length; i += 100) {
+        const slice = paths.slice(i, i + 100);
+        const include = new vscode.RelativePattern(root, slice.length === 1 ? slice[0] : `{${slice.join(',')}}`);
+        const patterns = Object.entries(excludesFor(root.uri)).filter(([, enabled]) => enabled).map(([pattern]) => pattern);
+        for (const file of await vscode.workspace.findFiles(include, patterns.length ? `{${patterns.join(',')}}` : undefined)) {
+          if (vscode.workspace.getWorkspaceFolder(file)?.uri.toString() === root.uri.toString()) eligible.add(file.toString());
+        }
+      }
+    }));
+    return eligible;
+  }
+  const watchPending = new Map<string, vscode.Uri>();
+  let watchTimer: NodeJS.Timeout | undefined;
+  let watchRun: Promise<void> = Promise.resolve();
+  function queueWatch(uri: vscode.Uri) {
+    if (!uri.fsPath.endsWith('.py')) return;
+    const key = uri.toString(); bump(key); watchPending.set(key, uri);
+    if (watchTimer) clearTimeout(watchTimer);
+    watchTimer = setTimeout(() => {
+      watchTimer = undefined;
+      const batch = [...watchPending.values()]; watchPending.clear();
+      watchRun = watchRun.catch(() => { }).then(() => processWatch(batch));
+      void watchRun.catch(error => outputChannel.error(`Failed to update watched files: ${error}`));
+    }, 200);
+  }
+  async function processWatch(batch: vscode.Uri[]) {
+    if (!store.isActive || getConfiguration().get<string>('indexingStrategy', 'onSave') === 'manual') return;
+    const changes: [string, FileData | undefined][] = [];
+    const candidates = batch.filter(uri => !store.getSaved(uri)?.workspaceIndexed);
+    const eligibility = await eligibleFiles(candidates);
+    const tasks = batch.map(uri => async () => {
+      try {
+        const key = uri.toString(), expected = epoch(key);
+        if (openDocument(uri)?.isDirty) { deferredWatch.add(key); return; }
+        let stat: vscode.FileStat | undefined;
+        try { stat = await vscode.workspace.fs.stat(uri); } catch (error) {
+          if (!(error instanceof vscode.FileSystemError) || error.code !== 'FileNotFound') return;
+        }
+        if (epoch(key) !== expected) return;
+        const old = store.getSaved(uri);
+        if (!stat) {
+          if (old?.workspaceIndexed) { invalidateTargets(key); store.delete(uri); eligibleWorkspaceFiles?.delete(key); changes.push([key, undefined]); }
+          return;
+        }
+        if (old?.mtime === stat.mtime && old.workspaceIndexed) return;
+        if (!old?.workspaceIndexed && !eligibility.has(key) || epoch(key) !== expected) return;
+        eligibleWorkspaceFiles?.add(key);
+        const data = await analyzeFile(uri, true);
+        if (!data || openDocument(uri)?.isDirty || epoch(key) !== expected) return;
+        let after: vscode.FileStat;
+        try { after = await vscode.workspace.fs.stat(uri); } catch { return; }
+        if (after.mtime !== stat.mtime || epoch(key) !== expected) return;
+        data.mtime = stat.mtime; data.workspaceIndexed = true;
+        invalidateTargets(key);
+        if (commitAnalysis(uri, data)) changes.push([key, data]);
+      } catch (error) { outputChannel.error(`Failed to update watched file ${uri.toString()}: ${error}`); }
+    });
+    await limitConcurrency(tasks, getConfiguration().get<number>('indexingConcurrency', 6));
+    if (!changes.length) return;
+    recordLocal(localResolver.applyChanges(changes.map(([uri]) => [uri, store.getSaved(vscode.Uri.parse(uri))])));
+    store.scheduleSave(); codeLensProvider.refresh();
+    for (const editor of vscode.window.visibleTextEditors) void updateDecorations(editor);
+    void Promise.resolve(vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Resolving...' },
+      (progress, token) => resolvePendingBases(token, progress))).then(() => {
+        codeLensProvider.refresh();
+        for (const editor of vscode.window.visibleTextEditors) void updateDecorations(editor);
+      }).catch(error => outputChannel.error(`Failed to resolve watched files: ${error}`));
+  }
+  const watcher = vscode.workspace.createFileSystemWatcher('**/*.py');
+  context.subscriptions.push(watcher, watcher.onDidCreate(queueWatch), watcher.onDidChange(queueWatch), watcher.onDidDelete(queueWatch));
+  function queueIndexedChildren(uri: vscode.Uri) {
+    const prefix = uri.toString().replace(/\/$/, '') + '/';
+    for (const [key, data] of store.entries()) if (data.workspaceIndexed && (key === uri.toString() || key.startsWith(prefix))) queueWatch(vscode.Uri.parse(key));
+  }
+  context.subscriptions.push(vscode.workspace.onDidDeleteFiles(event => {
+    for (const uri of event.files) { if (uri.fsPath.endsWith('.py')) queueWatch(uri); else queueIndexedChildren(uri); }
+  }), vscode.workspace.onDidRenameFiles(event => {
+    for (const file of event.files) {
+      if (file.oldUri.fsPath.endsWith('.py')) { queueWatch(file.oldUri); queueWatch(file.newUri); continue; }
+      const prefix = file.oldUri.toString().replace(/\/$/, '') + '/';
+      const target = file.newUri.toString().replace(/\/$/, '') + '/';
+      for (const [key, data] of store.entries()) if (data.workspaceIndexed && key.startsWith(prefix)) {
+        queueWatch(vscode.Uri.parse(key)); queueWatch(vscode.Uri.parse(target + key.slice(prefix.length)));
+      }
+      if (file.newUri.fsPath.endsWith('.py')) queueWatch(file.newUri);
+    }
+  }));
 
   async function runIndexing(force: boolean = false) {
     const previous = indexingRun;
@@ -554,20 +728,21 @@ export async function activate(context: vscode.ExtensionContext) {
       const eligible = new Set(allFiles.map(file => file.toString()));
       eligibleWorkspaceFiles = eligible;
       for (const file of allFiles) {
-        const data = store.get(file);
+        const data = store.getSaved(file);
         if (data && !data.workspaceIndexed) { data.workspaceIndexed = true; store.changed(file.toString()); }
       }
+      const changedFiles = new Set<string>();
       const stale = new Set<string>();
       for (const [uri, data] of store.entries()) {
         if (data.workspaceIndexed && !eligible.has(uri)) stale.add(uri);
       }
       if (stale.size) {
-        for (const uri of stale) store.delete(vscode.Uri.parse(uri));
+        for (const uri of stale) { invalidateTargets(uri); store.delete(vscode.Uri.parse(uri)); changedFiles.add(uri); }
         for (const [uri, data] of store.entries()) {
           let changed = false;
           for (const cls of data.classes) for (const base of cls.bases) {
             if (stale.has(base.uri)) {
-              base.uri = ''; base.name = base.originalName || base.name; base.resolution = undefined; changed = true;
+              base.uri = ''; base.name = base.originalName || base.name; base.resolution = undefined; base.targetId = undefined; changed = true;
             }
           }
           if (changed) store.changed(uri);
@@ -578,13 +753,15 @@ export async function activate(context: vscode.ExtensionContext) {
       const discoveryStart = Date.now();
       const filesToIndex: vscode.Uri[] = [];
       const fileStats = new Map<string, number>();
+      const fileEpochs = new Map<string, number>();
 
       const statTasks = allFiles.map(file => async () => {
         if (token.isCancellationRequested) return;
         try {
           const stat = await vscode.workspace.fs.stat(file);
           fileStats.set(file.toString(), stat.mtime);
-          if (force || !store.get(file) || store.get(file)!.mtime !== stat.mtime) {
+          fileEpochs.set(file.toString(), epoch(file.toString()));
+          if (force || !store.getSaved(file) || store.getSaved(file)!.mtime !== stat.mtime) {
             filesToIndex.push(file);
           }
         } catch (e) { }
@@ -597,16 +774,19 @@ export async function activate(context: vscode.ExtensionContext) {
       if (totalToIndex > 0) {
         outputChannel.info(`[1/2] Discovering ${totalToIndex} project files...`);
         const projectTasks = filesToIndex.map(file => async () => {
-          if (token.isCancellationRequested) return;
-          const data = await analyzeFile(file);
-          if (data) {
-            const after = await vscode.workspace.fs.stat(file);
-            const before = fileStats.get(file.toString());
-            if (after.mtime !== before) return;
-            data.mtime = openDocument(file)?.isDirty ? 0 : before || 0;
-            data.workspaceIndexed = true;
-            commitAnalysis(file, data);
-          }
+          if (token.isCancellationRequested || openDocument(file)?.isDirty) return;
+          try {
+            const data = await analyzeFile(file, true);
+            if (data) {
+              const after = await vscode.workspace.fs.stat(file);
+              const before = fileStats.get(file.toString());
+              if (after.mtime !== before || epoch(file.toString()) !== fileEpochs.get(file.toString()) || openDocument(file)?.isDirty) return;
+              data.mtime = openDocument(file)?.isDirty ? 0 : before || 0;
+              data.workspaceIndexed = true;
+              invalidateTargets(file.toString());
+              if (commitAnalysis(file, data)) changedFiles.add(file.toString());
+            }
+          } catch (error) { outputChannel.error(`Failed to index ${file.toString()}: ${error}`); }
         });
 
         let lastReportedProgress = 0;
@@ -630,8 +810,9 @@ export async function activate(context: vscode.ExtensionContext) {
       if (!store.isActive) return;
       outputChannel.info(`Discovery: ${totalToIndex} files in ${Date.now() - discoveryStart}ms.`);
       const localStart = Date.now();
-      const localCount = resolveLocal(store.entries(), vscode.workspace.workspaceFolders || [], eligibleWorkspaceFiles);
-      restorePending();
+      const localCount = force
+        ? localResolver.rebuild(store.entries(), vscode.workspace.workspaceFolders || [], eligibleWorkspaceFiles)
+        : localResolver.applyChanges([...changedFiles].map(uri => [uri, store.getSaved(vscode.Uri.parse(uri))]));
       recordLocal(localCount);
       outputChannel.info(`Local resolution: ${localCount.resolved} bases in ${Date.now() - localStart}ms.`);
       await flushChanges();
@@ -674,11 +855,12 @@ export async function activate(context: vscode.ExtensionContext) {
   function resolveOpenEditor(editor: vscode.TextEditor) {
     if (!store.isActive) return;
     if (editor.document.languageId !== 'python') return;
+    const before = store.getSaved(editor.document.uri);
     includeOnDemand(editor.document.uri);
     void updateDecorations(editor).then(() => {
       if (!store.isActive) return;
-      const local = resolveLocal(store.entries(), vscode.workspace.workspaceFolders || [], eligibleWorkspaceFiles);
-      recordLocal(local);
+      const cached = store.getSaved(editor.document.uri);
+      if (cached && cached !== before) recordLocal(localResolver.applyChanges([[editor.document.uri.toString(), cached]]));
       store.scheduleSave();
       codeLensProvider.refresh();
       void updateDecorations(editor);
@@ -692,20 +874,35 @@ export async function activate(context: vscode.ExtensionContext) {
 
   if (vscode.window.activeTextEditor) resolveOpenEditor(vscode.window.activeTextEditor);
 
+  context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => { void runIndexing(true); }),
+    vscode.workspace.onDidChangeConfiguration(event => {
+      if (event.affectsConfiguration('pythonInheritance.indexingStrategy')) {
+        for (const timer of previews.values()) clearTimeout(timer); previews.clear();
+        for (const doc of openDocuments.values()) store.clearPreview(doc.uri);
+        codeLensProvider.refresh();
+      }
+      if (event.affectsConfiguration('pythonInheritance.exclude') || event.affectsConfiguration('search.exclude') || event.affectsConfiguration('files.exclude')) void runIndexing(true);
+    }));
   context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument(async (doc: vscode.TextDocument) => {
       if (!store.isActive || doc.languageId !== 'python') return;
-      if (getConfiguration().get<string>('indexingStrategy') !== 'onSave') return;
+      if (getConfiguration().get<string>('indexingStrategy', 'onSave') === 'manual') return;
+      const key = doc.uri.toString();
+      const timer = previews.get(key); if (timer) clearTimeout(timer); previews.delete(key);
+      store.clearPreview(doc.uri);
+      bump(key); const expected = epoch(key);
 
       try {
         const data = await analyzeFile(doc.uri);
-        if (!data) return;
+        if (!data || doc.isDirty || epoch(key) !== expected) return;
         const stat = await vscode.workspace.fs.stat(doc.uri);
+        if (doc.isDirty || epoch(key) !== expected) return;
         data.mtime = doc.isDirty ? 0 : stat.mtime;
         data.workspaceIndexed = store.get(doc.uri)?.workspaceIndexed;
         includeOnDemand(doc.uri);
         if (!commitAnalysis(doc.uri, data)) return;
-        recordLocal(resolveLocal(store.entries(), vscode.workspace.workspaceFolders || [], eligibleWorkspaceFiles));
+        invalidateTargets(key);
+        recordLocal(localResolver.applyChanges([[key, data]]));
         store.scheduleSave();
         codeLensProvider.refresh();
         if (vscode.window.activeTextEditor?.document === doc) void updateDecorations(vscode.window.activeTextEditor);
@@ -786,10 +983,10 @@ export async function activate(context: vscode.ExtensionContext) {
       if (!fileData) return;
 
       const cursor = editor.selection.active;
-      const cls = fileData.classes.find(c => InheritanceStore.toRange(c.range).contains(cursor));
+      const cls = containingClass(fileData, cursor);
       if (!cls) return;
 
-      const mro = visibleMRO(editor.document.uri.toString(), cls.className);
+      const mro = visibleMRO(cls);
       if (mro.length > 0) {
         const target = mro[0];
         const doc = await vscode.workspace.openTextDocument(vscode.Uri.parse(target.uri));
@@ -808,10 +1005,10 @@ export async function activate(context: vscode.ExtensionContext) {
       if (!fileData) return;
 
       const cursor = editor.selection.active;
-      const cls = fileData.classes.find(c => InheritanceStore.toRange(c.range).contains(cursor));
+      const cls = containingClass(fileData, cursor);
       if (!cls) return;
 
-      const subs = visibleSubclasses(editor.document.uri.toString(), cls.className);
+      const subs = visibleSubclasses(cls);
       if (subs.length > 0) {
         const target = subs[0];
         const doc = await vscode.workspace.openTextDocument(vscode.Uri.parse(target.uri));
@@ -842,8 +1039,8 @@ class InheritanceCodeLensProvider implements vscode.CodeLensProvider {
 
     const lenses: vscode.CodeLens[] = [];
     for (const node of fileData.classes) {
-      const mro = visibleMRO(document.uri.toString(), node.className);
-      const subClasses = visibleDescendants(document.uri.toString(), node.className);
+      const mro = visibleMRO(node);
+      const subClasses = visibleDescendants(node);
       const membersByName = new Map<string, { class: ClassNode; member: ClassNode['members'][number] }[]>();
       for (const child of subClasses) {
         const seen = new Set<string>();
