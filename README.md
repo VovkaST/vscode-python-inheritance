@@ -8,27 +8,31 @@ Visualize Python class inheritance and method overrides right in your editor's g
 
 ## Main Features
 
-- **Gutter Icons**: Instant visual cues (↑, ↓, ↕) in the gutter to see if a method is an override or has implementations in subclasses.
-- **CodeLens Links**: Clickable links above methods/variables for quick navigation to parents or children.
-- **Smart Hops**: Support for re-exports and deep resolution through `__init__.py` (Standard & Third-party libraries support).
-- **Class Variables Support**: Visualize overrides for class fields and constants.
-- **High Performance**: Custom graph-based indexing engine that works in the background and respects your CPU/RAM.
-- **Configurable**: Choose what to visualize and when to index.
+- **Gutter Icons** — Instant visual cues (↑, ↓, ↕) in the gutter to see if a method is an override or has implementations in subclasses.
+- **CodeLens Links** — Clickable links above methods/variables for quick navigation to parents or children.
+- **Smart Hops** — Support for re-exports and deep resolution through `__init__.py` (Standard & Third-party libraries support).
+- **Class Variables Support** — Visualize overrides for class fields and constants.
+- **High Performance** — Custom graph-based indexing engine that works in the background and respects your CPU/RAM.
+- **Configurable** — Choose what to visualize and when to index.
 
 ## Customization
 
-The extension provides several options to balance performance and visibility:
+Configure indexing and inheritance visibility in the extension settings.
 
-- **Analyze External Libraries**: Enable/disable deep analysis of system and third-party packages.
-- **Visualize Variables/Methods**: Separately toggle visibility for class fields and methods.
-- **Indexing Strategy**: 
-    - `onType`: Real-time updates as you type (with a smart 1.5s delay).
-    - `onSave`: Update index only when you save a file.
-    - `manual`: For maximum control, update only via command or on file open.
-- **Index on Startup**: Background scan of the whole workspace on extension start.
+- **Semantic resolution** (`pythonInheritance.semanticResolution`) — `onOpen` (default) builds a local workspace graph first, then asks the language server about unresolved relationships in visible Python files and reachable ancestors. `background` asks the language server about unresolved relationships throughout the workspace and can take considerably longer. Dynamic, ambiguous and external inheritance may remain incomplete until semantic resolution runs.
+- **Analyze External Libraries** — Enable/disable deep analysis of system and third-party packages.
+- **Visualize Variables/Methods** — Separately toggle visibility for class fields and methods.
+- **Indexing Strategy** —
+    - `onType` — Real-time updates as you type (with a smart 1.5s delay).
+    - `onSave` — Update index only when you save a file.
+    - `manual` — For maximum control, update only via command or on file open.
+- **Index on Startup** — Background scan of the whole workspace on extension start.
+- **Index exclusions** (`pythonInheritance.exclude`) uses a per-workspace-folder glob-to-boolean map to exclude paths from the background workspace scan. By default, `.git`, `node_modules`, `.venv`, `venv`, `.tox`, `.nox`, and `__pycache__` are excluded at any depth. Set a default pattern such as `"**/.venv/**": false` to include it, or add patterns set to `true`. VS Code's `files.exclude` and boolean `search.exclude` settings also apply and can still exclude a pattern that is enabled here. Add paths listed only in `.gitignore` to these settings as needed.
+
+When external library analysis is disabled, targets outside the workspace and targets inside the excluded standard Python environment directories are hidden.
 
 ## How it works
-The extension builds a **high-performance inheritance graph** of your entire project. Unlike other tools, it doesn't overload the Language Server (Pylance) with per-method requests but calculates relations in-memory, ensuring a smooth experience even on large projects.
+The extension parses workspace files locally and builds an inheritance graph using unambiguous declarations and imports. Unlike other tools, it doesn't overload the Language Server (Pylance) with per-method requests but calculates relations in-memory, ensuring a smooth experience even on large projects.
 
 ---
 

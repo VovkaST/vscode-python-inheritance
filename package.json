@@ -2,7 +2,7 @@
   "name": "vscode-python-inheritance",
   "displayName": "Python Inheritance Visualizer",
   "description": "Visualize Python class inheritance and method overrides with Gutter icons and CodeLens, just like in PyCharm.",
-  "version": "0.3.13",
+  "version": "0.4.1",
   "license": "MIT",
   "publisher": "KorotkoVladimir",
   "repository": {
@@ -49,6 +49,19 @@
     "configuration": {
       "title": "Python Inheritance",
       "properties": {
+        "pythonInheritance.semanticResolution": {
+          "type": "string",
+          "default": "onOpen",
+          "enum": [
+            "onOpen",
+            "background"
+          ],
+          "enumDescriptions": [
+            "Resolve unresolved relationships for visible files and their ancestors.",
+            "Resolve unresolved relationships throughout the workspace in the background."
+          ],
+          "description": "Controls semantic resolution of dynamic and external inheritance. Background mode may take a long time on large projects."
+        },
         "pythonInheritance.analyzeExternalLibraries": {
           "type": "boolean",
           "default": true,
@@ -90,6 +103,15 @@
           "minimum": 1,
           "maximum": 20,
           "description": "Parallel Indexing Threads: Maximum number of files analyzed concurrently. Increase to speed up indexing on multi-core systems."
+        },
+        "pythonInheritance.exclude": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "description": "Glob exclusions for the background workspace scan. Set a default pattern to false to include it. files.exclude and search.exclude also apply.",
+          "scope": "resource"
         }
       }
     }
@@ -107,5 +129,8 @@
     "@vscode/vsce": "^3.7.1",
     "typescript": "^5.4.5"
   },
-  "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e"
+  "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e",
+  "dependencies": {
+    "@lezer/python": "^1.1.21"
+  }
 }

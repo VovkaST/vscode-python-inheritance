@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import type { PythonBinding } from './pythonParser';
 
 export interface SerializedRange {
   startLine: number;
@@ -12,6 +13,9 @@ export interface ClassBase {
   uri: string;
   range: SerializedRange;
   resolvePos?: { line: number, character: number };
+  fullName?: string;
+  originalName?: string;
+  resolution?: 'local' | 'semantic';
 }
 
 export interface ClassNode {
@@ -26,10 +30,14 @@ export interface ClassNode {
 export interface FileData {
   mtime: number;
   classes: ClassNode[];
+  bindings?: PythonBinding[];
+  hasErrors?: boolean;
+  workspaceIndexed?: boolean;
 }
 
 export interface StoredData {
   version: string;
+  schema: number;
   files: Record<string, FileData>;
 }
 
@@ -44,38 +52,8 @@ export class InheritanceStore {
   }
 
   private load() {
-    const stored = this.context.workspaceState.get<any>(InheritanceStore.STORAGE_KEY);
-    if (stored) {
-      let files: Record<string, any>;
-
-      // Handle migration from old format (Record<string, FileData>) to new format (StoredData)
-      if (stored.version && stored.files) {
-        files = stored.files;
-        if (stored.version !== this.version) {
-          console.log(`[InheritanceStore] Version mismatch: stored=${stored.version}, current=${this.version}`);
-          // Potential migration logic here
-        }
-      } else {
-        files = stored;
-      }
-
-      for (const fileUri in files) {
-        const fileData = files[fileUri];
-        if (fileData.classes) {
-          for (const node of fileData.classes) {
-            // Existing migration for members/methods
-            if ((node as any).methods && !node.members) {
-              node.members = (node as any).methods.map((m: any) => ({
-                ...m,
-                kind: m.kind || vscode.SymbolKind.Method
-              }));
-              delete (node as any).methods;
-            }
-          }
-        }
-      }
-      this.cache = new Map(Object.entries(files));
-    }
+    const stored = this.context.workspaceState.get<StoredData>(InheritanceStore.STORAGE_KEY);
+    if (stored?.schema === 3 && stored.files) this.cache = new Map(Object.entries(stored.files));
   }
 
   public async save() {
@@ -86,14 +64,23 @@ export class InheritanceStore {
 
     const storedData: StoredData = {
       version: this.version,
+      schema: 3,
       files
     };
 
     await this.context.workspaceState.update(InheritanceStore.STORAGE_KEY, storedData);
   }
 
+  public entries(): IterableIterator<[string, FileData]> {
+    return this.cache.entries();
+  }
+
   public get(uri: vscode.Uri): FileData | undefined {
     return this.cache.get(uri.toString());
+  }
+
+  public delete(uri: vscode.Uri) {
+    this.cache.delete(uri.toString());
   }
 
   public set(uri: vscode.Uri, data: FileData) {
@@ -103,7 +90,7 @@ export class InheritanceStore {
   /**
    * Finds all parents of a class (recursive)
    */
-  public getFullMRO(uri: string, className: string): ClassNode[] {
+  public getFullMRO(uri: string, className: string, visible: (uri: string) => boolean = () => true): ClassNode[] {
     const mro: ClassNode[] = [];
     const visited = new Set<string>();
     const queue: { uri: string, name: string }[] = [{ uri, name: className }];
@@ -114,6 +101,7 @@ export class InheritanceStore {
       if (visited.has(key)) continue;
       visited.add(key);
 
+      if (!visible(current.uri)) continue;
       const fileData = this.cache.get(current.uri);
       if (fileData) {
         const node = fileData.classes.find(c => c.className === current.name);
