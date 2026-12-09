@@ -14,8 +14,14 @@ export class LocalResolver {
   private dependencies = new Map<string, Set<string>>();
   private dependents = new Map<string, Set<string>>();
 
+  /** Создаёт индекс для указанных корней рабочего пространства. */
   constructor(roots: readonly vscode.WorkspaceFolder[] = []) { this.roots = roots; }
+  /** Строит ключ имени модуля в пределах корня. */
   private key(root: string, name: string): string { return JSON.stringify([root, name]); }
+  /**
+   * Создаёт описание пригодного Python-модуля. Возвращает `undefined` при ошибках разбора или отсутствии подходящего
+   * корня.
+   */
   private module(uri: string, data: FileData): Module | undefined {
     if (!data.bindings || data.hasErrors) return;
     const parsed = vscode.Uri.parse(uri);
@@ -37,6 +43,7 @@ export class LocalResolver {
     }
     return { root: root.uri.toString(), uri, data, name, packageName: isInit ? name : parts.slice(0, -1).join('.'), bindings, uncertain };
   }
+  /** Добавляет модуль в индекс и список кандидатов на его имя. */
   private add(mod: Module): void {
     this.modules.set(mod.uri, mod);
     const key = this.key(mod.root, mod.name);
@@ -44,6 +51,7 @@ export class LocalResolver {
     if (!candidates) this.candidates.set(key, candidates = new Set());
     candidates.add(mod.uri);
   }
+  /** Удаляет модуль и его запись среди кандидатов. */
   private remove(uri: string): void {
     const mod = this.modules.get(uri);
     if (!mod) return;
@@ -52,6 +60,7 @@ export class LocalResolver {
     candidates?.delete(uri);
     if (!candidates?.size) this.candidates.delete(key);
   }
+  /** Удаляет прямые и обратные зависимости источника. */
   private clearDependencies(uri: string): void {
     for (const key of this.dependencies.get(uri) || []) {
       const sources = this.dependents.get(key);
@@ -60,6 +69,7 @@ export class LocalResolver {
     }
     this.dependencies.delete(uri);
   }
+  /** Заменяет зависимости источника и обновляет обратный индекс. */
   private setDependencies(uri: string, keys: Set<string>): void {
     this.clearDependencies(uri);
     this.dependencies.set(uri, keys);
@@ -69,6 +79,9 @@ export class LocalResolver {
       sources.add(uri);
     }
   }
+  /**
+   * Перестраивает индекс по файлам выбранных корней и разрешает базы. `eligible` ограничивает набор файлов.
+   */
   public rebuild(entries: Iterable<[string, FileData]>, roots: readonly vscode.WorkspaceFolder[], eligible?: ReadonlySet<string>): LocalResolution {
     this.roots = roots;
     this.modules.clear(); this.candidates.clear(); this.dependencies.clear(); this.dependents.clear();
@@ -79,6 +92,10 @@ export class LocalResolver {
     }
     return this.resolveSources(new Set(this.modules.keys()), false);
   }
+  /**
+   * Обновляет изменённые или удалённые модули и повторно разрешает базы изменённых модулей и зависимых от них
+   * источников.
+   */
   public applyChanges(changes: Iterable<[string, FileData | undefined]>): LocalResolution {
     const updates = new Map(changes);
     const keys = new Set<string>();
@@ -93,10 +110,14 @@ export class LocalResolver {
     for (const key of keys) for (const uri of this.dependents.get(key) || []) affected.add(uri);
     return this.resolveSources(affected, true);
   }
+  /** Разрешает базы переданного временного снимка без изменения постоянного индекса зависимостей. */
   public preview(uri: string, data: FileData): void {
     const mod = this.module(uri, data);
     if (mod) this.resolveModule(mod, new Set(), new Set(), true, false);
   }
+  /**
+   * Разрешает затронутые источники, обновляет их зависимости и возвращает изменённые URI и количество разрешённых баз.
+   */
   private resolveSources(affectedUris: Set<string>, invalidateSemantic: boolean): LocalResolution {
     const changedUris = new Set<string>();
     let resolved = 0;
@@ -109,7 +130,9 @@ export class LocalResolver {
     }
     return { resolved, changedUris, affectedUris };
   }
+  /** Разрешает базы одного модуля по однозначным привязкам и импортам, изменяя данные классов и собирая зависимости. */
   private resolveModule(source: Module, dependencies: Set<string>, changedUris: Set<string>, preview: boolean, invalidateSemantic: boolean): number {
+    /** Ищет единственный модуль по имени и записывает зависимость, учитывая временный снимок. */
     const lookup = (root: string, name: string): Module | undefined => {
       const key = this.key(root, name);
       dependencies.add(key);
@@ -124,6 +147,7 @@ export class LocalResolver {
       }
       return candidates?.size === 1 ? this.modules.get(candidates.values().next().value!) : undefined;
     };
+    /** Следует по цепочке привязок и импортов до класса. Неоднозначность и циклы оставляют базу неразрешённой. */
     const follow = (root: string, moduleName: string, parts: string[], seen: Set<string>): { uri: string; name: string; targetId: string } | undefined => {
       const mod = lookup(root, moduleName);
       if (!mod || parts.length === 0 || mod.uncertain) return;

@@ -7,7 +7,8 @@ export interface InheritanceInfo {
 
 export class PythonAnalyzer {
   /**
-   * Finds base class implementations of a given member (method or variable).
+   * Находит реализации метода или поля в базовых классах. При отсутствии иерархии использует определения из заголовка
+   * класса.
    */
   static async findSuperImplementations(uri: vscode.Uri, position: vscode.Position, memberName: string, memberKind?: vscode.SymbolKind): Promise<vscode.Location[]> {
     let superItems: vscode.TypeHierarchyItem[] = [];
@@ -51,6 +52,7 @@ export class PythonAnalyzer {
       );
       if (!symbols) return [];
 
+      /** Рекурсивно ищет первый класс, содержащий исходную позицию. */
       const findClassContaining = (syms: vscode.DocumentSymbol[]): vscode.DocumentSymbol | undefined => {
         for (const s of syms) {
           if ((s.kind === vscode.SymbolKind.Class) && s.range.contains(position)) return s;
@@ -126,9 +128,7 @@ export class PythonAnalyzer {
     return superLocs;
   }
 
-  /**
-   * Helper to find a member within a specific class in a file.
-   */
+  /** Находит расположение члена в указанном классе файла. Возвращает `undefined`, если символ не найден. */
   private static async findMemberInFile(uri: vscode.Uri, className: string, memberName: string, memberKind?: vscode.SymbolKind): Promise<vscode.Location | undefined> {
     const symbols = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>(
       'vscode.executeDocumentSymbolProvider',
@@ -136,6 +136,7 @@ export class PythonAnalyzer {
     );
     if (!symbols) return undefined;
 
+    /** Рекурсивно ищет член нужного класса с учётом необязательного вида символа. */
     const findMember = (syms: vscode.DocumentSymbol[]): vscode.DocumentSymbol | undefined => {
       for (const s of syms) {
         if (s.name === className && (s.kind === vscode.SymbolKind.Class || s.kind === vscode.SymbolKind.Interface)) {
@@ -154,9 +155,7 @@ export class PythonAnalyzer {
     return memberSym ? new vscode.Location(uri, memberSym.selectionRange) : undefined;
   }
 
-  /**
-   * Finds subclass overrides of a given method.
-   */
+  /** Находит реализации через провайдер и исключает исходное расположение. */
   static async findSubImplementations(uri: vscode.Uri, position: vscode.Position): Promise<vscode.Location[]> {
     const implementations = await vscode.commands.executeCommand<vscode.Location[] | vscode.LocationLink[]>(
       'vscode.executeImplementationProvider',

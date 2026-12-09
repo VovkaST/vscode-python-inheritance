@@ -10,11 +10,16 @@ export type PythonBinding =
   | { kind: 'import'; name: string; module: string; imported?: string; level: number; line: number; aliased?: boolean };
 export interface ParsedPythonFile { classes: ClassNode[]; bindings: PythonBinding[]; hasErrors: boolean }
 
+/**
+ * Разбирает исходный Python-текст в классы и привязки модуля. `uri` записывается в каждый найденный класс.
+ * `hasErrors` отражает ошибки дерева разбора.
+ */
 export function parsePython(source: string, uri: string): ParsedPythonFile {
   const classes: ClassNode[] = [];
   const bindings: PythonBinding[] = [];
   const lines = [0];
   for (let i = 0; i < source.length; i++) if (source.charCodeAt(i) === 10) lines.push(i + 1);
+  /** Преобразует смещение в координаты с нуля. Столбец измеряется в единицах UTF-16. */
   function pos(offset: number) {
     let lo = 0;
     let hi = lines.length;
@@ -25,21 +30,26 @@ export function parsePython(source: string, uri: string): ParsedPythonFile {
     }
     return { line: lo, character: offset - lines[lo] };
   }
+  /** Преобразует границы смещений в сериализуемый диапазон. */
   function range(from: number, to: number): SerializedRange {
     const a = pos(from), b = pos(to);
     return { startLine: a.line, startChar: a.character, endLine: b.line, endChar: b.character };
   }
+  /** Возвращает исходный фрагмент синтаксического узла. */
   const text = (n: SyntaxNode) => source.slice(n.from, n.to);
+  /** Собирает непосредственных потомков синтаксического узла. */
   function children(n: SyntaxNode): SyntaxNode[] {
     const result: SyntaxNode[] = [];
     for (let c = n.firstChild; c; c = c.nextSibling) result.push(c);
     return result;
   }
+  /** Проверяет наличие узла ошибки в пределах синтаксического узла. */
   function hasError(n: SyntaxNode): boolean {
     const c = n.cursor();
     do { if (c.type.isError) return true; } while (c.next() && c.from <= n.to);
     return false;
   }
+  /** Добавляет привязки импорта. Условные или ошибочные импорты помечает как неизвестные. */
   function imports(n: SyntaxNode, conditional: boolean) {
     const cs = children(n), line = pos(n.from).line;
     const from = cs[0]?.name === 'from';
@@ -49,6 +59,7 @@ export function parsePython(source: string, uri: string): ParsedPythonFile {
     const level = prefix.match(/^\.+/)?.[0].length || 0;
     prefix = prefix.slice(level);
     let group: SyntaxNode[] = [];
+    /** Добавляет привязку текущей группы импортируемых имён и очищает группу. */
     const emit = () => {
       const raw = group.filter(c => !['(', ')', 'Comment'].includes(c.name));
       group = [];
@@ -73,6 +84,7 @@ export function parsePython(source: string, uri: string): ParsedPythonFile {
     }
     emit();
   }
+  /** Собирает имена целей обычного, цепочного или составного присваивания. */
   function targets(n: SyntaxNode): SyntaxNode[] {
     const cs = children(n); const found: SyntaxNode[] = [];
     for (const c of cs) {
@@ -89,6 +101,7 @@ export function parsePython(source: string, uri: string): ParsedPythonFile {
     return found;
   }
   // Изменение атрибута может изменить результат разрешения имени модуля.
+  /** Помечает корневое имя изменяемого атрибута как неизвестную привязку. */
   function recordMemberTarget(node: SyntaxNode, line: number) {
     if (node.name === 'TupleExpression' || node.name === 'ArrayExpression') {
       for (const child of children(node)) recordMemberTarget(child, line);
@@ -101,12 +114,14 @@ export function parsePython(source: string, uri: string): ParsedPythonFile {
       bindings.push({ kind: 'unknown', name: text(root), line });
     }
   }
+  /** Учитывает изменения атрибутов в левой части присваивания. */
   function recordAssignmentMemberTargets(node: SyntaxNode) {
     const nodes = children(node);
     const lastOp = nodes.reduce((last, c, i) => c.name === 'AssignOp' || c.name === 'UpdateOp' ? i : last, -1);
     if (lastOp < 0) return;
     for (const target of nodes.slice(0, lastOp)) recordMemberTarget(target, pos(node.from).line);
   }
+  /** Создаёт описание класса с базами и членами. Возвращает `undefined` для класса без имени. */
   function makeClass(n: SyntaxNode, outer: SyntaxNode): ClassNode | undefined {
     const cs = children(n), name = cs.find(c => c.name === 'VariableName');
     if (!name) return;
@@ -114,6 +129,7 @@ export function parsePython(source: string, uri: string): ParsedPythonFile {
     const args = cs.find(c => c.name === 'ArgList');
     if (args) {
       let group: SyntaxNode[] = [];
+      /** Добавляет очередную позиционную базу класса, сохраняя позицию для семантического разрешения. */
       const emit = () => {
         const parts = group.filter(c => !['(', ')', 'Comment'].includes(c.name)); group = [];
         if (!parts.length || parts.some(c => c.name === 'AssignOp')) return;
@@ -136,6 +152,7 @@ export function parsePython(source: string, uri: string): ParsedPythonFile {
     }
     const members: ClassNode['members'] = [];
     const body = cs.find(c => c.name === 'Body');
+    /** Добавляет методы, свойства и поля тела класса, обходя условные блоки. */
     function member(n: SyntaxNode, wrapper = n) {
       if (n.name === 'DecoratedStatement') {
         for (const c of children(n)) {
@@ -168,6 +185,7 @@ export function parsePython(source: string, uri: string): ParsedPythonFile {
     if (body) for (const c of children(body)) member(c);
     return { uri, className: text(name), range: range(outer.from, outer.to), selectionRange: range(name.from, name.to), members, bases };
   }
+  /** Обходит дерево, собирая классы во всех областях и привязки только на уровне модуля. */
   function walk(n: SyntaxNode, scope: 'module' | 'nested', conditional: boolean, wrapper = n) {
     if (n.name === 'DecoratedStatement') {
       for (const c of children(n)) if (c.name === 'ClassDefinition' || c.name === 'FunctionDefinition') walk(c, scope, conditional, n);

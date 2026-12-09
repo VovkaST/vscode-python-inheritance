@@ -29,6 +29,7 @@ export interface ClassNode {
   bases: ClassBase[];
 }
 
+/** Формирует идентификатор объявления по имени и позиции внутри файла. */
 export function classId(node: ClassNode): string {
   return JSON.stringify([node.className, node.selectionRange.startLine, node.selectionRange.startChar]);
 }
@@ -58,15 +59,18 @@ export class InheritanceStore {
   private timer: NodeJS.Timeout | undefined;
   private disabled = false;
   private persistenceAvailable = true;
+  /** Показывает, доступны ли обновления графа. */
   public get isActive(): boolean { return !this.disabled; }
   private readonly persistence: IndexPersistence;
   public readonly version: string;
 
+  /** Создаёт хранилище индекса для контекста расширения. */
   constructor(context: vscode.ExtensionContext) {
     this.version = context.extension.packageJSON.version;
     this.persistence = new IndexPersistence(context);
   }
 
+  /** Загружает сохранённые данные и восстанавливает обратные индексы. При ошибке отключает последующее сохранение. */
   public async load(): Promise<void> {
     try {
       this.cache = await this.persistence.load();
@@ -77,10 +81,12 @@ export class InheritanceStore {
     }
   }
 
+  /** Формирует ключ связи по URI и точному идентификатору либо имени класса. */
   private edgeKey(uri: string, value: string, exact: boolean): string {
     return JSON.stringify([uri, exact ? 'id' : 'name', value]);
   }
 
+  /** Перестраивает обратные связи файла по его текущим данным с учётом черновика. */
   private reindex(uri: string): void {
     for (const edge of this.fileEdges.get(uri) || []) {
       const nodes = this.reverse.get(edge.key);
@@ -106,6 +112,7 @@ export class InheritanceStore {
     else this.fileEdges.delete(uri);
   }
 
+  /** Перестраивает индекс ссылок из сохранённых данных файла. */
   private reindexIncoming(uri: string): void {
     for (const target of this.committedTargets.get(uri) || []) {
       const sources = this.incoming.get(target);
@@ -125,6 +132,7 @@ export class InheritanceStore {
     else this.committedTargets.delete(uri);
   }
 
+  /** Отмечает изменение сохранённого файла, обновляет индексы и очередь записи. */
   public changed(uri: string): void {
     if (this.disabled) return;
     const saved = this.cache.get(uri);
@@ -134,10 +142,12 @@ export class InheritanceStore {
     this.dirty.set(uri, ++this.generation);
   }
 
+  /** Обновляет обратные связи после изменения черновика без постановки его на сохранение. */
   public previewChanged(uri: string): void {
     if (!this.disabled) this.reindex(uri);
   }
 
+  /** Откладывает сохранение и заменяет ранее запланированный таймер. */
   public scheduleSave(): void {
     if (this.disabled) return;
     if (this.timer) clearTimeout(this.timer);
@@ -147,6 +157,7 @@ export class InheritanceStore {
     }, 200);
   }
 
+  /** Последовательно сохраняет ожидающие изменения. Повторные изменения во время записи остаются в очереди. */
   public async save(): Promise<void> {
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
     const work = this.flushRun.catch(() => { }).then(async () => {
@@ -161,6 +172,7 @@ export class InheritanceStore {
     await work;
   }
 
+  /** Отключает хранилище и очищает сохранённый индекс. При ошибке восстанавливает возможность работы. */
   public async clear(): Promise<void> {
     this.disabled = true;
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
@@ -175,20 +187,27 @@ export class InheritanceStore {
     }
   }
 
+  /** Возвращает черновик файла при его наличии, иначе сохранённые данные. */
   private effective(uri: string): FileData | undefined {
     return this.previews.get(uri) ?? this.cache.get(uri);
   }
 
+  /** Перечисляет только сохранённые данные файлов. */
   public entries(): IterableIterator<[string, FileData]> { return this.cache.entries(); }
+  /** Возвращает текущие данные файла, предпочитая черновик сохранённой версии. */
   public get(uri: vscode.Uri): FileData | undefined { return this.effective(uri.toString()); }
+  /** Возвращает сохранённые данные файла без учёта черновика. */
   public getSaved(uri: vscode.Uri): FileData | undefined { return this.cache.get(uri.toString()); }
+  /** Проверяет наличие черновика файла. */
   public hasPreview(uri: vscode.Uri): boolean { return this.previews.has(uri.toString()); }
+  /** Устанавливает черновик и обновляет обратные связи без сохранения на диск. */
   public setPreview(uri: vscode.Uri, data: FileData): void {
     if (this.disabled) return;
     const key = uri.toString();
     this.previews.set(key, data);
     this.previewChanged(key);
   }
+  /** Удаляет черновик, восстанавливает связи и сообщает, был ли он удалён. */
   public clearPreview(uri: vscode.Uri): boolean {
     if (this.disabled) return false;
     const key = uri.toString();
@@ -196,6 +215,7 @@ export class InheritanceStore {
     if (removed) this.previewChanged(key);
     return removed;
   }
+  /** Удаляет данные файла и его черновик из индекса, обновляя связи и очередь сохранения. */
   public delete(uri: vscode.Uri): void {
     if (this.disabled) return;
     const key = uri.toString();
@@ -203,6 +223,7 @@ export class InheritanceStore {
     if (this.cache.delete(key)) this.changed(key);
     else if (previewRemoved) this.previewChanged(key);
   }
+  /** Заменяет сохранённые данные файла, удаляет его черновик и отмечает изменение. */
   public set(uri: vscode.Uri, data: FileData): void {
     if (this.disabled) return;
     const key = uri.toString();
@@ -210,10 +231,12 @@ export class InheritanceStore {
     this.cache.set(key, data); this.changed(key);
   }
 
+  /** Возвращает URI сохранённых файлов, ссылающихся на указанный файл. */
   public getReferencingFiles(targetUri: string): readonly string[] {
     return [...(this.incoming.get(targetUri) || [])];
   }
 
+  /** Получает или строит индекс классов снимка по идентификатору и имени. */
   private classIndex(data: FileData | undefined): { ids: Map<string, ClassNode>; names: Map<string, ClassNode[]> } {
     if (!data) return { ids: new Map(), names: new Map() };
     const existing = this.classIndexes.get(data);
@@ -229,6 +252,10 @@ export class InheritanceStore {
     return index;
   }
 
+  /**
+   * Разрешает ссылку на базовый класс с учётом точной идентичности и неоднозначности черновика. При отсутствии
+   * надёжного совпадения возвращает `undefined`.
+   */
   public getClassForBase(base: ClassBase): ClassNode | undefined {
     const data = this.effective(base.uri);
     const index = this.classIndex(data);
@@ -246,8 +273,13 @@ export class InheritanceStore {
     return matches.length === 1 ? matches[0] : undefined;
   }
 
+  /**
+   * Обходит доступных предков в ширину, исключая исходный класс и циклы. Невидимая вершина прерывает обход своей
+   * ветви.
+   */
   public getFullMRO(node: ClassNode, visible: (uri: string) => boolean = () => true): ClassNode[] {
     const result: ClassNode[] = [];
+    /** Формирует ключ посещённой вершины с учётом файла и позиции объявления. */
     const key = (item: ClassNode) => JSON.stringify([item.uri, classId(item)]);
     const visited = new Set<string>();
     const queue = [node];
@@ -266,6 +298,7 @@ export class InheritanceStore {
     return result;
   }
 
+  /** Возвращает непосредственных наследников в порядке индекса, проверяя точное разрешение ссылки. */
   public getSubclasses(node: ClassNode): ClassNode[] {
     const ids = [classId(node)];
     if (this.previews.has(node.uri)) {
@@ -284,7 +317,9 @@ export class InheritanceStore {
     }));
   }
 
+  /** Обходит видимых потомков в ширину без повторов. Невидимая вершина исключает свою ветвь. */
   public getDescendants(node: ClassNode, visible: (uri: string) => boolean = () => true): ClassNode[] {
+    /** Формирует ключ посещённой вершины с учётом файла и позиции объявления. */
     const key = (item: ClassNode) => JSON.stringify([item.uri, classId(item)]);
     const visited = new Set([key(node)]);
     const result: ClassNode[] = [];
@@ -301,10 +336,12 @@ export class InheritanceStore {
     return result;
   }
 
+  /** Преобразует сохранённый диапазон в диапазон VS Code. */
   public static toRange(sr: SerializedRange): vscode.Range {
     return new vscode.Range(sr.startLine, sr.startChar, sr.endLine, sr.endChar);
   }
 
+  /** Преобразует диапазон VS Code в сериализуемый вид. */
   public static fromRange(r: vscode.Range): SerializedRange {
     return {
       startLine: r.start.line,

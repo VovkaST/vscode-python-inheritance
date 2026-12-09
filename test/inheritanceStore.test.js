@@ -27,8 +27,12 @@ const originalLoad = Module._load;
 Module._load = function (request, ...args) {
   return request === 'vscode' ? vscode : originalLoad.call(this, request, ...args);
 };
-const { InheritanceStore, classId } = require(path.join(process.env.STORE_TEST_OUT || path.join(__dirname, '../out'), 'inheritanceStore.js'));
-Module._load = originalLoad;
+let InheritanceStore, classId;
+try {
+  ({ InheritanceStore, classId } = require(path.join(process.env.TEST_OUT_DIR || path.join(__dirname, '../out'), 'inheritanceStore.js')));
+} finally {
+  Module._load = originalLoad;
+}
 
 const node = (file, name, line, bases = []) => ({
   uri: file, className: name, selectionRange: { startLine: line, startChar: 0 }, range: {}, members: [], bases,
