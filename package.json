@@ -2,7 +2,7 @@
   "name": "vscode-python-inheritance",
   "displayName": "Python Inheritance Visualizer",
   "description": "Visualize Python class inheritance and method overrides with Gutter icons and CodeLens, just like in PyCharm.",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "license": "MIT",
   "publisher": "KorotkoVladimir",
   "repository": {
@@ -13,8 +13,7 @@
     "vscode": "^1.90.0"
   },
   "extensionDependencies": [
-    "ms-python.python",
-    "ms-python.vscode-pylance"
+    "ms-python.python"
   ],
   "categories": [
     "Programming Languages"

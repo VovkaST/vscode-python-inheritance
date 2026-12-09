@@ -19,7 +19,7 @@ Visualize Python class inheritance and method overrides right in your editor's g
 
 Configure indexing and inheritance visibility in the extension settings.
 
-- **Semantic resolution** (`pythonInheritance.semanticResolution`) — `onOpen` (default) builds a local workspace graph first, then asks the language server about unresolved relationships in visible Python files and reachable ancestors. `background` asks the language server about unresolved relationships throughout the workspace and can take considerably longer. Dynamic, ambiguous and external inheritance may remain incomplete until semantic resolution runs.
+- **Semantic resolution** (`pythonInheritance.semanticResolution`) — `onOpen` (default) builds a local workspace graph first, then asks a compatible language provider, if available, about unresolved relationships in visible Python files and reachable ancestors. `background` requests resolution throughout the workspace and can take considerably longer.
 - **Analyze External Libraries** — Enable/disable deep analysis of system and third-party packages.
 - **Visualize Variables/Methods** — Separately toggle visibility for class fields and methods.
 - **Indexing Strategy** —
@@ -34,7 +34,7 @@ When external library analysis is disabled, targets outside the workspace and ta
 ## How it works
 Gutter icons and CodeLens include indirect overrides. Go to Sub navigates to a direct subclass. Each workspace has its own saved index, which is updated for changed files.
 
-The extension parses workspace files locally and builds an inheritance graph using unambiguous declarations and imports. Unlike other tools, it doesn't overload the Language Server (Pylance) with per-method requests but calculates relations in-memory, ensuring a smooth experience even on large projects.
+The extension parses workspace files locally and builds an inheritance graph using unambiguous declarations and imports. It calculates relations in memory without sending per-method requests to the language server. Without a compatible language provider, the local graph remains available, but some external, dynamic or ambiguous inheritance relationships may be missing.
 
 ---
 
@@ -69,7 +69,7 @@ In the editor, you will see clickable links and gutter icons:
 
 ## Requirements
 - **Python** extension (ms-python.python)
-- **Pylance** language server (Recommended)
+- An optional Python language provider, such as Pylance in VS Code, can resolve additional relationships.
 
 ## License
 MIT. See [LICENSE](LICENSE) for details.
