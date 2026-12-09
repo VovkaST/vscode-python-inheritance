@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import type { PythonBinding } from './pythonParser';
+import { IndexPersistence } from './indexPersistence';
 
 export interface SerializedRange {
   startLine: number;
@@ -35,56 +36,110 @@ export interface FileData {
   workspaceIndexed?: boolean;
 }
 
-export interface StoredData {
-  version: string;
-  schema: number;
-  files: Record<string, FileData>;
-}
-
 export class InheritanceStore {
-  public static readonly STORAGE_KEY = 'pythonInheritanceGraph';
-  private cache: Map<string, FileData> = new Map();
+  private cache = new Map<string, FileData>();
+  private reverse = new Map<string, Set<ClassNode>>();
+  private fileEdges = new Map<string, { key: string; node: ClassNode }[]>();
+  private dirty = new Map<string, number>();
+  private generation = 0;
+  private flushRun: Promise<void> = Promise.resolve();
+  private timer: NodeJS.Timeout | undefined;
+  private disabled = false;
+  private persistenceAvailable = true;
+  public get isActive(): boolean { return !this.disabled; }
+  private readonly persistence: IndexPersistence;
   public readonly version: string;
 
-  constructor(private context: vscode.ExtensionContext) {
+  constructor(context: vscode.ExtensionContext) {
     this.version = context.extension.packageJSON.version;
-    this.load();
+    this.persistence = new IndexPersistence(context);
   }
 
-  private load() {
-    const stored = this.context.workspaceState.get<StoredData>(InheritanceStore.STORAGE_KEY);
-    if (stored?.schema === 3 && stored.files) this.cache = new Map(Object.entries(stored.files));
-  }
-
-  public async save() {
-    const files: Record<string, FileData> = {};
-    for (const [uri, data] of this.cache) {
-      files[uri] = data;
+  public async load(): Promise<void> {
+    try {
+      this.cache = await this.persistence.load();
+      for (const uri of this.cache.keys()) this.reindex(uri);
+    } catch (error) {
+      this.persistenceAvailable = false;
+      throw error;
     }
-
-    const storedData: StoredData = {
-      version: this.version,
-      schema: 3,
-      files
-    };
-
-    await this.context.workspaceState.update(InheritanceStore.STORAGE_KEY, storedData);
   }
 
-  public entries(): IterableIterator<[string, FileData]> {
-    return this.cache.entries();
+  private edgeKey(uri: string, name: string): string { return JSON.stringify([uri, name]); }
+
+  private reindex(uri: string): void {
+    for (const edge of this.fileEdges.get(uri) || []) {
+      const nodes = this.reverse.get(edge.key);
+      nodes?.delete(edge.node);
+      if (!nodes?.size) this.reverse.delete(edge.key);
+    }
+    const edges: { key: string; node: ClassNode }[] = [];
+    for (const node of this.cache.get(uri)?.classes || []) for (const base of node.bases) {
+      if (!base.uri) continue;
+      const key = this.edgeKey(base.uri, base.name);
+      let nodes = this.reverse.get(key);
+      if (!nodes) this.reverse.set(key, nodes = new Set());
+      nodes.add(node);
+      edges.push({ key, node });
+    }
+    if (edges.length) this.fileEdges.set(uri, edges);
+    else this.fileEdges.delete(uri);
   }
 
-  public get(uri: vscode.Uri): FileData | undefined {
-    return this.cache.get(uri.toString());
+  public changed(uri: string): void {
+    if (this.disabled) return;
+    this.reindex(uri);
+    this.dirty.set(uri, ++this.generation);
   }
 
-  public delete(uri: vscode.Uri) {
-    this.cache.delete(uri.toString());
+  public scheduleSave(): void {
+    if (this.disabled) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.save().catch(error => console.error('Failed to save inheritance cache:', error));
+    }, 200);
   }
 
-  public set(uri: vscode.Uri, data: FileData) {
-    this.cache.set(uri.toString(), data);
+  public async save(): Promise<void> {
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    const work = this.flushRun.catch(() => { }).then(async () => {
+      if (this.disabled || !this.persistenceAvailable) return;
+      const versions = new Map(this.dirty);
+      const changes = new Map<string, FileData | undefined>();
+      for (const uri of versions.keys()) changes.set(uri, this.cache.get(uri));
+      await this.persistence.save(this.cache, changes);
+      for (const [uri, version] of versions) if (this.dirty.get(uri) === version) this.dirty.delete(uri);
+    });
+    this.flushRun = work;
+    await work;
+  }
+
+  public async clear(): Promise<void> {
+    this.disabled = true;
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    await this.flushRun.catch(() => { });
+    try {
+      await this.persistence.clear();
+      this.cache.clear(); this.reverse.clear(); this.fileEdges.clear(); this.dirty.clear();
+    } catch (error) {
+      this.disabled = false;
+      if (this.dirty.size) this.scheduleSave();
+      throw error;
+    }
+  }
+
+  public entries(): IterableIterator<[string, FileData]> { return this.cache.entries(); }
+  public get(uri: vscode.Uri): FileData | undefined { return this.cache.get(uri.toString()); }
+  public delete(uri: vscode.Uri): void {
+    if (this.disabled) return;
+    const key = uri.toString();
+    if (this.cache.delete(key)) this.changed(key);
+  }
+  public set(uri: vscode.Uri, data: FileData): void {
+    if (this.disabled) return;
+    const key = uri.toString();
+    this.cache.set(key, data); this.changed(key);
   }
 
   /**
@@ -122,15 +177,24 @@ export class InheritanceStore {
    * Finds all direct subclasses of a class
    */
   public getSubclasses(uri: string, className: string): ClassNode[] {
-    const subs: ClassNode[] = [];
-    for (const [fileUri, data] of this.cache) {
-      for (const node of data.classes) {
-        if (node.bases.some(b => b.uri === uri && b.name === className)) {
-          subs.push(node);
-        }
+    return [...(this.reverse.get(this.edgeKey(uri, className)) || [])];
+  }
+
+  public getDescendants(uri: string, className: string, visible: (uri: string) => boolean = () => true): ClassNode[] {
+    const root = this.edgeKey(uri, className);
+    const visited = new Set([root]);
+    const emitted = new Set<ClassNode>();
+    const result: ClassNode[] = [];
+    const queue = [{ uri, name: className }];
+    for (let i = 0; i < queue.length; i++) {
+      for (const node of this.getSubclasses(queue[i].uri, queue[i].name)) {
+        const key = this.edgeKey(node.uri, node.className);
+        if (key === root || !visible(node.uri)) continue;
+        if (!emitted.has(node)) { emitted.add(node); result.push(node); }
+        if (!visited.has(key)) { visited.add(key); queue.push({ uri: node.uri, name: node.className }); }
       }
     }
-    return subs;
+    return result;
   }
 
   public static toRange(sr: SerializedRange): vscode.Range {

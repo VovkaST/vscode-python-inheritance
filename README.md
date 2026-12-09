@@ -32,6 +32,8 @@ Configure indexing and inheritance visibility in the extension settings.
 When external library analysis is disabled, targets outside the workspace and targets inside the excluded standard Python environment directories are hidden.
 
 ## How it works
+Gutter icons and CodeLens include indirect overrides. Go to Sub navigates to a direct subclass. Each workspace has its own saved index, which is updated for changed files.
+
 The extension parses workspace files locally and builds an inheritance graph using unambiguous declarations and imports. Unlike other tools, it doesn't overload the Language Server (Pylance) with per-method requests but calculates relations in-memory, ensuring a smooth experience even on large projects.
 
 ---

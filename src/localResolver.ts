@@ -7,7 +7,7 @@ import type { PythonBinding } from './pythonParser';
 type Module = { root: string; uri: string; data: FileData; name: string; packageName: string; bindings: Map<string, PythonBinding[]>; uncertain: boolean };
 
 /** Resolve only unambiguous module-level bindings; everything else stays semantic. */
-export function resolveLocal(entries: IterableIterator<[string, FileData]>, roots: readonly vscode.WorkspaceFolder[], eligible?: ReadonlySet<string>): { resolved: number; changed: boolean } {
+export function resolveLocal(entries: IterableIterator<[string, FileData]>, roots: readonly vscode.WorkspaceFolder[], eligible?: ReadonlySet<string>): { resolved: number; changedUris: Set<string> } {
   const modules = new Map<string, Module | null>();
   const sources: Module[] = [];
   for (const [uri, data] of entries) {
@@ -64,15 +64,15 @@ export function resolveLocal(entries: IterableIterator<[string, FileData]>, root
     return follow(root, prefix, tail, seen);
   }
   let resolved = 0;
-  let changed = false;
+  const changedUris = new Set<string>();
   for (const mod of sources) for (const cls of mod.data.classes) for (const base of cls.bases) {
     if (base.uri && base.resolution !== 'local') continue;
     const expression = base.fullName || base.originalName || base.name;
     let found: { uri: string; name: string } | undefined;
     const clsBinding = mod.bindings.get(cls.className);
     if (clsBinding?.length === 1 && clsBinding[0].kind === 'class' && clsBinding[0].line === cls.selectionRange.startLine &&
-        mod.data.classes.filter(c => c.className === cls.className).length === 1 &&
-        /^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*$/.test(expression)) {
+      mod.data.classes.filter(c => c.className === cls.className).length === 1 &&
+      /^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*$/.test(expression)) {
       const parts = expression.split('.');
       const first = mod.bindings.get(parts[0]);
       if (!mod.uncertain && first?.length === 1 && first[0].line < cls.range.startLine) {
@@ -80,13 +80,13 @@ export function resolveLocal(entries: IterableIterator<[string, FileData]>, root
       }
     }
     if (found) {
-      if (base.uri !== found.uri || base.name !== found.name || base.resolution !== 'local') changed = true;
+      if (base.uri !== found.uri || base.name !== found.name || base.resolution !== 'local') { changedUris.add(mod.uri); }
       base.originalName ||= base.name;
       base.uri = found.uri; base.name = found.name; base.resolution = 'local'; resolved++;
     } else if (base.resolution === 'local') {
-      changed = true;
+      changedUris.add(mod.uri);
       base.uri = ''; base.resolution = undefined; base.name = base.originalName || base.name;
     }
   }
-  return { resolved, changed };
+  return { resolved, changedUris };
 }
